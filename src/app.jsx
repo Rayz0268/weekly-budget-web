@@ -229,6 +229,10 @@
     // Every balance change the app knows about, per account, oldest first, each with the running
     // balance after it. "Anchors" set a balance outright — the main account's starting balance at
     // the start of each pay period, or a balance you reported — and everything else moves money.
+    // Budget lines (income, savings, allocations…) are dated at the start of their pay period, so
+    // a balance you report later in the period would hide any change you make to them afterwards.
+    // Each report remembers what the budget had moved into the account by then ("planned"), and
+    // whatever the budget has changed by since is added back on top of it.
     function accountLedger(store) {
       const accounts = store.accounts || [];
       const by = {};
@@ -243,21 +247,21 @@
         if (!b) return;
         const start = startOfDay(p.startDate), src = p.period;
         add(PRIMARY_ID, start, b.startingBalance, "Starting balance", { anchor: true, order: 0, src });
-        add(PRIMARY_ID, start, b.totalIncome, "Income", { src });
+        add(PRIMARY_ID, start, b.totalIncome, "Income", { src, plan: true });
         if (b.savings) {
           const to = savingsTarget(b.savingsTo, accounts);
-          add(PRIMARY_ID, start, -b.savings, to ? "Savings → " + (accounts.find((a) => a.id === to) || {}).name : "Savings", { src });
-          if (to) add(to, start, b.savings, "Savings", { src });
+          add(PRIMARY_ID, start, -b.savings, to ? "Savings → " + (accounts.find((a) => a.id === to) || {}).name : "Savings", { src, plan: true });
+          if (to) add(to, start, b.savings, "Savings", { src, plan: true });
         }
-        add(PRIMARY_ID, start, -b.insurance, "Insurance", { src });
-        add(PRIMARY_ID, start, -b.cashSetAside, "Travel cash", { src });
+        add(PRIMARY_ID, start, -b.insurance, "Insurance", { src, plan: true });
+        add(PRIMARY_ID, start, -b.cashSetAside, "Travel cash", { src, plan: true });
         (b.allocations || []).forEach((a) => {
           const amt = a.amount || 0;
           if (!amt) return;
           const hold = a.accountId && by[a.accountId] ? a.accountId : null;
           const name = (a.name || "").trim() || "Allocation";
-          if (hold !== PRIMARY_ID) add(PRIMARY_ID, start, -amt, hold ? name + " → " + (accounts.find((x) => x.id === hold) || {}).name : name, { src });
-          if (hold && hold !== PRIMARY_ID) add(hold, start, amt, name + " (set aside)", { src });
+          if (hold !== PRIMARY_ID) add(PRIMARY_ID, start, -amt, hold ? name + " → " + (accounts.find((x) => x.id === hold) || {}).name : name, { src, plan: true });
+          if (hold && hold !== PRIMARY_ID) add(hold, start, amt, name + " (set aside)", { src, plan: true });
           if (hold && a.paidAt) add(hold, a.paidAt, -amt, name + " paid", { src });
         });
         const cash = isCashTx(p);
@@ -266,7 +270,12 @@
           add(PRIMARY_ID, t.date || start, (isRefundCat(t.category) ? 1 : -1) * (t.amount || 0), t.merchant || catLabel(t.category), { tx: true, src });
         });
       });
-      (store.balanceLog || []).forEach((x) => add(x.accountId, x.date, x.balance, "Balance updated", { anchor: true, order: 2, logId: x.id }));
+      const plannedBy = (acct, ts) => ev.reduce((s, e) => (e.plan && e.acct === acct && e.date <= ts ? s + e.amount : s), 0);
+      (store.balanceLog || []).forEach((x) => {
+        const since = typeof x.planned === "number" ? Math.round((plannedBy(x.accountId, x.date) - x.planned) * 100) / 100 : 0;
+        add(x.accountId, x.date, x.balance, "Balance updated", { anchor: true, order: 2, logId: x.id });
+        if (Math.abs(since) >= 0.005) add(x.accountId, x.date, since, "Budget changes since this update", { order: 3 });
+      });
       ev.sort((a, b) => (a.date - b.date) || (a.order - b.order));
       ev.forEach((e) => by[e.acct].push(e));
       Object.keys(by).forEach((k) => {
@@ -275,6 +284,8 @@
       });
       return by;
     }
+    // What the budget had moved into an account by a given time (see accountLedger).
+    const plannedTotal = (store, acct, ts) => Math.round((accountLedger(store)[acct] || []).reduce((s, e) => (e.plan && e.date <= ts ? s + e.amount : s), 0) * 100) / 100;
     const balanceAt = (list, ts) => { let v = null; for (let i = 0; i < list.length && list[i].date <= ts; i++) v = list[i].bal; return v; };
 
     const BAL_RANGES = [
@@ -3426,7 +3437,7 @@
         });
       };
       const addBalance = (accountId, balance, date, quiet) => {
-        const entry = { id: "b" + uid(), accountId, balance, date };
+        const entry = { id: "b" + uid(), accountId, balance, date, planned: plannedTotal(store, accountId, date) };
         setStore((s) => ({ ...s, balanceLog: [...(s.balanceLog || []), entry] }));
         if (quiet) return;
         const name = ((store.accounts || []).find((a) => a.id === accountId) || {}).name || "Account";
