@@ -126,6 +126,7 @@
     const UPDATED_KEY = "weekly-budget-updatedAt";
     const ACCENT_KEY = "weekly-budget-accent";
     const SYNC_KEY = "weekly-budget-sync-v1";
+    const SYNC_COPY_KEY = "weekly-budget-sync-copy-v2"; // full copy of the last synced version
     const CARRY_KEY = "weekly-budget-carry";
     const ONBOARD_KEY = "weekly-budget-onboarded-v1";
 
@@ -466,48 +467,77 @@
     }
 
     /* ================= Sync merge ================= */
-    // The period + purchase ids present in the last version both sides agreed on. Against it, a
-    // purchase missing from one side was either deleted there (it's in the base) or added on the
-    // other side since (it isn't).
+    // Ids of the periods, purchases and balance updates in the last synced version. Older app
+    // versions kept only this, so it's the fallback when the full last-synced copy is missing.
     const syncBase = (s) => ({
       p: s.periods.map((p)=>p.id),
       t: [].concat(...s.periods.map((p)=>(p.transactions||[]).map((t)=>t.id))),
       b: (s.balanceLog||[]).map((x)=>x.id),
     });
+    const isPlainObj = (v) => !!v && typeof v === "object" && !Array.isArray(v);
+    const sameJSON = (a, b) => a === b || JSON.stringify(a) === JSON.stringify(b);
+    const idList = (l) => Array.isArray(l) && l.every((x)=>isPlainObj(x) && x.id != null) && new Set(l.map((x)=>String(x.id))).size === l.length;
 
-    // Both devices edited since they last synced. Settings, budgets and names come from `win`
-    // (the newer side); periods and purchases added or deleted on either side are all kept.
-    function mergeStores(win, lose, base) {
-      const bp = new Set((base && base.p) || []), bt = new Set((base && base.t) || []);
-      const loseById = {};
-      lose.periods.forEach((p)=>{ loseById[p.id] = p; });
-      const winIds = new Set(win.periods.map((p)=>p.id));
-      const mergeTx = (wp, lp) => {
-        if (!Array.isArray(wp.transactions) || !Array.isArray(lp.transactions)) return wp;
-        const wIds = new Set(wp.transactions.map((t)=>t.id)), lIds = new Set(lp.transactions.map((t)=>t.id));
-        const kept = wp.transactions.filter((t)=>lIds.has(t.id) || !bt.has(t.id)); // drop ones `lose` deleted
-        const added = lp.transactions.filter((t)=>!wIds.has(t.id) && !bt.has(t.id)); // ones `lose` added
-        if (!added.length && kept.length === wp.transactions.length) return wp;
-        return { ...wp, transactions:[...kept, ...added] };
-      };
-      const periods = [];
-      win.periods.forEach((p)=>{
-        const lp = loseById[p.id];
-        if (lp) periods.push(mergeTx(p, lp));
-        else if (!bp.has(p.id)) periods.push(p); // new on `win`; otherwise `lose` deleted it
-      });
-      const loseNew = lose.periods.filter((p)=>!winIds.has(p.id) && !bp.has(p.id));
-      // Reported account balances merge like purchases: additions and deletions on both sides are kept.
-      const bb = new Set((base && base.b) || []);
-      const wl = win.balanceLog || [], ll = lose.balanceLog || [];
-      const wlIds = new Set(wl.map((x)=>x.id)), llIds = new Set(ll.map((x)=>x.id));
-      const balanceLog = [...wl.filter((x)=>llIds.has(x.id) || !bb.has(x.id)), ...ll.filter((x)=>!wlIds.has(x.id) && !bb.has(x.id))];
-      const merged = { ...win, periods:[...loseNew, ...periods], balanceLog };
-      if (!merged.periods.length) return win;
-      if (!merged.periods.some((p)=>p.id===merged.activePeriodId)) {
-        merged.activePeriodId = (merged.periods.find((p)=>p.type==="single") || merged.periods[0]).id;
+    // Three-way merge of two edited copies (a = this device, b = the cloud) against the version
+    // both started from (`base`). Whatever only one side changed is taken from that side — so a
+    // device that sat closed for a month and changed nothing can never roll the other one back.
+    // Lists of records with ids (periods, purchases, accounts…) merge record by record: additions
+    // on either side are kept; a record deleted on one side goes, unless the other side edited it.
+    // Only a field both sides changed differently is a real conflict, and `aWins` picks for those.
+    // base === undefined means there's no common version: records are then combined, except ids
+    // in `gone` (the legacy id list — in the last sync, now missing from one side = deleted there).
+    function merge3(base, a, b, aWins, gone) {
+      if (sameJSON(a, b)) return a;
+      if (base !== undefined) {
+        if (sameJSON(base, a)) return b;
+        if (sameJSON(base, b)) return a;
       }
-      return merged;
+      if (isPlainObj(a) && isPlainObj(b)) {
+        const bo = isPlainObj(base) ? base : null;
+        const out = {};
+        Object.keys(a).concat(Object.keys(b).filter((k)=>!(k in a))).forEach((k)=>{
+          const inBase = !!bo && k in bo;
+          if (k in a && k in b) { out[k] = merge3(inBase ? bo[k] : undefined, a[k], b[k], aWins, gone); return; }
+          const v = k in a ? a[k] : b[k];
+          if (inBase && sameJSON(bo[k], v)) return; // the other side removed it and this side didn't touch it
+          out[k] = v;
+        });
+        return out;
+      }
+      if (idList(a) && idList(b) && (base === undefined || idList(base))) return mergeList(base, a, b, aWins, gone);
+      return aWins ? a : b;
+    }
+    function mergeList(base, a, b, aWins, gone) {
+      const byId = (l) => { const m = new Map(); l.forEach((x)=>m.set(String(x.id), x)); return m; };
+      const am = byId(a), bm = byId(b), basem = base ? byId(base) : null;
+      const pick = (id) => {
+        const x = am.get(id), y = bm.get(id);
+        if (x && y) return merge3(basem ? basem.get(id) : undefined, x, y, aWins, gone);
+        const only = x || y;
+        if (basem) { const was = basem.get(id); return was !== undefined && sameJSON(was, only) ? null : only; }
+        return gone && gone.has(id) ? null : only;
+      };
+      // Keep the winning side's order; records only the other side has go after the record they
+      // followed there (or first), so a new period still lands at the top.
+      const first = aWins ? a : b, second = aWins ? b : a, firstM = aWins ? am : bm;
+      const lead = [], after = new Map();
+      let anchor = null;
+      second.forEach((x)=>{
+        const id = String(x.id);
+        if (firstM.has(id)) { anchor = id; return; }
+        if (anchor == null) lead.push(id); else { if (!after.has(anchor)) after.set(anchor, []); after.get(anchor).push(id); }
+      });
+      const out = [];
+      const emit = (id) => { const r = pick(id); if (r) out.push(r); };
+      lead.forEach(emit);
+      first.forEach((x)=>{ const id = String(x.id); emit(id); (after.get(id)||[]).forEach(emit); });
+      return out;
+    }
+    function mergeStores(base, local, remote, localWins, gone) {
+      const m = normalize(merge3(base, local, remote, localWins, gone));
+      if (!m || !m.periods.length) return remote;
+      if (!m.periods.some((p)=>p.id===m.activePeriodId)) m.activePeriodId = (m.periods.find((p)=>p.type==="single") || m.periods[0]).id;
+      return m;
     }
 
     function loadStore() {
@@ -2636,7 +2666,7 @@
             <div style={{ ...sectionLabel, marginTop:22 }}>ABOUT</div>
             <div style={{ background:C.card, border:`1px solid ${C.border}`, borderRadius:12, padding:16, textAlign:"center" }}>
               <div style={{ fontSize:14.5, fontWeight:700, color:C.text }}>Weekly Budget — Web</div>
-              <div style={{ fontSize:12.5, color:C.sub, marginTop:3 }}>Version 3.6 · Accounts &amp; balance charts</div>
+              <div style={{ fontSize:12.5, color:C.sub, marginTop:3 }}>Version 3.7 · Instant sync between devices</div>
               <div style={{ fontSize:11.5, color:C.muted, marginTop:6 }}>{user ? "Your data is synced to your Google account." : "Your data is stored only in this browser."} Press <strong>N</strong> anywhere to add a purchase.</div>
             </div>
             {backupOpen && <BackupModal store={store} onRestore={onRestore} onClose={()=>setBackupOpen(false)} />}
@@ -3072,9 +3102,10 @@
 
     /* ================= Cloud sync (Firebase) =================
        Each user's whole budget lives at budgets/{uid} as { data, travel, updatedAt } — the same doc
-       the Android app uses. Writes go through a transaction: if another device wrote since this one
-       last synced, the two versions are merged (periods and purchases added or deleted on either side
-       are kept; settings come from the newer side) instead of one overwriting the other. */
+       the Android app uses. Edits go up right away (and on hiding/closing the tab), inside a
+       transaction: if another device wrote since this one last synced, the two versions are merged
+       field by field against the last version both agreed on (merge3), so only what each side actually
+       changed is applied — a stale copy can't overwrite newer data. */
     function useCloudSync({ store, setStore, travel, setTravel, showToast }) {
       const [user, setUser] = useState(null);
       const [syncState, setSyncState] = useState("Local only");
@@ -3088,10 +3119,10 @@
       const sig = (s, t) => JSON.stringify({ d: s, t: normTravel(t) });
       const lastSyncedRef = useRef(sig(store, travel)); // content last loaded/synced — baseline for edit detection
       const localUpdatedRef = useRef((() => { try { return parseInt(localStorage.getItem(UPDATED_KEY) || "0", 10); } catch (e) { return 0; } })());
-      // The cloud version this browser last matched: { uid, at: its updatedAt, base: syncBase(it) }.
-      // A local edit newer than `at` hasn't reached the cloud; a cloud updatedAt other than `at`
-      // means another device wrote since. When both are true the two are merged, not replaced.
+      // The cloud version this device last matched: { uid, at: its updatedAt, base: syncBase(it) },
+      // plus a full copy of it ({ uid, at, data, travel }) — the common version merges compare against.
       const syncMetaRef = useRef((() => { try { return JSON.parse(localStorage.getItem(SYNC_KEY)) || null; } catch (e) { return null; } })());
+      const syncCopyRef = useRef((() => { try { return JSON.parse(localStorage.getItem(SYNC_COPY_KEY)) || null; } catch (e) { return null; } })());
       const writeTimer = useRef(null);
       const pushingRef = useRef(false);
       const pushAgainRef = useRef(false);
@@ -3107,13 +3138,33 @@
         localUpdatedRef.current = ts;
         try { localStorage.setItem(UPDATED_KEY, String(ts)); } catch (e) {}
       };
-      const markSynced = (data, at) => {
-        syncMetaRef.current = { uid: userRef.current && userRef.current.uid, at, base: syncBase(data) };
-        try { localStorage.setItem(SYNC_KEY, JSON.stringify(syncMetaRef.current)); } catch (e) {}
-      };
       // The sync point for this account — null if we last synced with a different one (or never).
       const syncedFor = (uid) => { const m = syncMetaRef.current; return m && m.uid === uid ? m : null; };
-      const hasUnsynced = () => { const m = syncedFor(userRef.current && userRef.current.uid); return localUpdatedRef.current > (m ? m.at : 0); };
+      const copyFor = (uid, m) => { const c = syncCopyRef.current; return m && c && c.uid === uid && c.at === m.at && c.data ? c : null; };
+      // Changes here that the cloud doesn't have yet: the data differs from the last synced copy
+      // (without that copy, only the edit clock can tell).
+      const hasUnsynced = () => {
+        const u = userRef.current && userRef.current.uid;
+        const m = syncedFor(u), c = copyFor(u, m);
+        if (c) return sig(storeRef.current, travelRef.current) !== sig(c.data, c.travel);
+        return localUpdatedRef.current > (m ? m.at : 0);
+      };
+      // Android keeps the app running in the background while a change is still on its way up.
+      const notifyPending = () => {
+        try {
+          if (window.AndroidUi && window.AndroidUi.setSyncPending)
+            window.AndroidUi.setSyncPending(!!(userRef.current && fbRef.current && (pushingRef.current || writeTimer.current || hasUnsynced())));
+        } catch (e) {}
+      };
+      const markSynced = (data, trav, at) => {
+        const uid = userRef.current && userRef.current.uid;
+        const d = normalize(data) || data;
+        syncMetaRef.current = { uid, at, base: syncBase(d) };
+        syncCopyRef.current = { uid, at, data: d, travel: normTravel(trav) };
+        try { localStorage.setItem(SYNC_KEY, JSON.stringify(syncMetaRef.current)); } catch (e) {}
+        try { localStorage.setItem(SYNC_COPY_KEY, JSON.stringify(syncCopyRef.current)); } catch (e) { try { localStorage.removeItem(SYNC_COPY_KEY); } catch (e2) {} }
+        notifyPending();
+      };
 
       // Apply data coming FROM the cloud without it counting as a local edit: set the
       // baseline + edit-time to match the incoming data before storing it, so the
@@ -3124,78 +3175,105 @@
         const t = hasTravel ? normTravel(travelField) : travelRef.current;
         lastSyncedRef.current = sig(n, t);
         setLocalUpdated(updatedAt || Date.now());
+        storeRef.current = n; travelRef.current = t;
         setStore(n);
         if (hasTravel) setTravel(t);
       };
 
       const schedulePush = (delay) => {
         if (writeTimer.current) clearTimeout(writeTimer.current);
-        writeTimer.current = setTimeout(push, delay);
+        writeTimer.current = setTimeout(() => { writeTimer.current = null; push(); }, delay);
+        notifyPending();
+      };
+      // Send anything waiting right now — the app or tab is going into the background or closing.
+      const flushNow = () => {
+        if (!fbRef.current || !userRef.current) return;
+        const waiting = !!writeTimer.current;
+        if (writeTimer.current) { clearTimeout(writeTimer.current); writeTimer.current = null; }
+        if (waiting || hasUnsynced()) push();
       };
 
-      // Write local data up inside a transaction, so a cloud version written since our last sync
-      // (by another device, while this one was offline) is merged in rather than overwritten.
+      // Write local data up inside a transaction. If another device wrote since this one last
+      // synced, the two versions are merged field by field against the last common version.
       const push = () => {
         const fb = fbRef.current, u = userRef.current;
         if (!fb || !u) return;
         if (pushingRef.current) { pushAgainRef.current = true; return; }
         pushingRef.current = true;
+        notifyPending();
         setSyncState("Saving…");
         const ref = fb.doc(fb.db, "budgets", u.uid);
         const local = storeRef.current, localTravel = normTravel(travelRef.current);
         const startSig = sig(local, localTravel);
         const localAt = localUpdatedRef.current;
-        const meta = syncedFor(u.uid);
-        const legacy = !syncMetaRef.current; // last synced before merging existed — no base recorded
+        const meta = syncedFor(u.uid), copy = copyFor(u.uid, meta);
+        const neverSynced = !syncMetaRef.current; // this device has never synced with any account
         fb.runTransaction(fb.db, async (t) => {
           const snap = await t.get(ref);
           const cloud = snap.exists() ? snap.data() : null;
           const cloudAt = (cloud && cloud.updatedAt) || 0;
           const cloudData = cloud && cloud.data ? normalize(cloud.data) : null;
+          const cloudTravel = cloud && cloud.travel != null ? normTravel(cloud.travel) : localTravel;
           const ts = Math.max(Date.now(), cloudAt + 1);
-          if (cloudData && (!meta || cloudAt !== meta.at)) {
-            const cloudTravel = cloud.travel != null ? normTravel(cloud.travel) : localTravel;
-            if (sig(cloudData, cloudTravel) === startSig) return { data: cloudData, travel: cloudTravel, at: cloudAt, merged: false };
-            const cloudWins = cloudAt > localAt;
-            // Data last synced with a different account: don't mix two people's budgets — newest wins.
-            const data = meta || legacy
-              ? mergeStores(cloudWins ? cloudData : local, cloudWins ? local : cloudData, meta ? meta.base : null)
-              : (cloudWins ? cloudData : local);
-            const travelOut = cloudWins ? cloudTravel : localTravel;
-            t.set(ref, { data, travel: travelOut, updatedAt: ts });
-            return { data, travel: travelOut, at: ts, merged: true };
+          if (cloudData && sig(cloudData, cloudTravel) === startSig) return { data: cloudData, travel: cloudTravel, at: cloudAt, changed: false };
+          // Nothing in the cloud yet, or it hasn't changed since we last synced: it takes ours as is.
+          if (!cloudData || (meta && cloudAt === meta.at)) {
+            t.set(ref, { data: local, travel: localTravel, updatedAt: ts });
+            return { data: local, travel: localTravel, at: ts, changed: false };
           }
-          if (cloudData && localAt <= meta.at) return { data: local, travel: localTravel, at: cloudAt, merged: false }; // nothing new on either side
-          t.set(ref, { data: local, travel: localTravel, updatedAt: ts });
-          return { data: local, travel: localTravel, at: ts, merged: false };
+          let data = cloudData, travelOut = cloudTravel;
+          if (meta || neverSynced) {
+            // Both sides may have changed. With the last common copy, the newer edit settles the
+            // rare field both changed; without it, the cloud does (older versions kept only ids).
+            const localWins = !!copy && localAt > cloudAt;
+            const legacy = meta && meta.base ? meta.base : null;
+            const gone = copy ? null : new Set([].concat((legacy && legacy.p) || [], (legacy && legacy.t) || [], (legacy && legacy.b) || []).map(String));
+            data = mergeStores(copy ? copy.data : undefined, local, cloudData, localWins, gone);
+            travelOut = normTravel(merge3(copy ? copy.travel : undefined, localTravel, cloudTravel, localWins, null));
+          } // else: last synced with a different account — never mix two people's budgets; the cloud's stays.
+          if (sig(data, travelOut) === sig(cloudData, cloudTravel)) return { data: cloudData, travel: cloudTravel, at: cloudAt, changed: true };
+          t.set(ref, { data, travel: travelOut, updatedAt: ts });
+          return { data, travel: travelOut, at: ts, changed: true };
         }).then((r) => {
           // Edited while the write was in flight: keep the old sync point so the next push merges again.
           if (sig(storeRef.current, travelRef.current) !== startSig) { pushAgainRef.current = true; return; }
-          if (r.merged) applyRemote(r.data, r.travel, r.at);
-          markSynced(r.data, r.at);
+          if (r.changed && sig(r.data, r.travel) !== startSig) applyRemote(r.data, r.travel, r.at);
+          markSynced(r.data, r.travel, r.at);
           setSyncState("Synced");
         }).catch(() => setSyncState(navigator.onLine === false ? "Offline · will sync" : "Sync error"))
           .finally(() => {
             pushingRef.current = false;
-            if (pushAgainRef.current) { pushAgainRef.current = false; schedulePush(300); }
+            if (pushAgainRef.current) { pushAgainRef.current = false; schedulePush(150); }
+            notifyPending();
           });
       };
 
-      // A cloud version arrived — on sign-in / reconnect, or another device wrote.
+      // A cloud version arrived — on sign-in / reconnect / coming back to the app, or another device wrote.
       const reconcile = (cloud) => {
         const u = userRef.current; if (!u) return;
         if (!cloud || !cloud.data) { schedulePush(0); return; }   // nothing in the cloud yet → seed it
         const meta = syncedFor(u.uid);
         const cloudAt = cloud.updatedAt || 0;
         if (meta && cloudAt === meta.at) {                        // our own write, or unchanged
-          if (hasUnsynced()) schedulePush(0); else setSyncState("Synced");
+          if (hasUnsynced()) schedulePush(0); else { setSyncState("Synced"); notifyPending(); }
           return;
         }
         const n = normalize(cloud.data);
-        const cloudTravel = cloud.travel != null ? normTravel(cloud.travel) : travelRef.current;
-        if (n && sig(n, cloudTravel) === sig(storeRef.current, travelRef.current)) { markSynced(n, cloudAt); setSyncState("Synced"); return; }
-        if (meta && !hasUnsynced()) { applyRemote(cloud.data, cloud.travel, cloudAt); markSynced(n, cloudAt); setSyncState("Synced"); return; }
+        const cloudTravel = cloud.travel != null ? normTravel(cloud.travel) : normTravel(travelRef.current);
+        if (n && sig(n, cloudTravel) === sig(storeRef.current, travelRef.current)) { markSynced(n, cloudTravel, cloudAt); setSyncState("Synced"); return; }
+        if (n && meta && !hasUnsynced() && !pushingRef.current && !writeTimer.current) {
+          applyRemote(cloud.data, cloud.travel, cloudAt); markSynced(n, cloudTravel, cloudAt); setSyncState("Synced"); return;
+        }
         schedulePush(0);                                          // changed on both sides → push() merges
+      };
+      // Ask the server directly (the live listener can go quiet while a tab or the phone sleeps).
+      const pull = () => {
+        const fb = fbRef.current, u = userRef.current;
+        if (!fb || !u) return;
+        if (!fb.getDocFromServer) { if (hasUnsynced()) schedulePush(0); return; }
+        fb.getDocFromServer(fb.doc(fb.db, "budgets", u.uid))
+          .then((s) => { if (userRef.current !== u) return; readyRef.current = true; reconcile(s.exists() ? s.data() : null); })
+          .catch(() => { if (navigator.onLine === false) setSyncState("Offline · will sync"); });
       };
 
       // bridge to window.__fb (set by the module loader); watch auth
@@ -3224,6 +3302,7 @@
         const fb = fbRef.current;
         readyRef.current = false;
         if (unsubDocRef.current) { unsubDocRef.current(); unsubDocRef.current = null; }
+        notifyPending();
         if (!fb || !user) return;
         setSyncState(navigator.onLine === false ? "Offline · will sync" : "Syncing…");
         const ref = fb.doc(fb.db, "budgets", user.uid);
@@ -3235,24 +3314,31 @@
         return () => { if (unsubDocRef.current) { unsubDocRef.current(); unsubDocRef.current = null; } };
       }, [user]);
 
-      // Retry a failed (offline) push when the connection or the tab comes back.
+      // Going to the background / closing: send pending changes now. Coming back or reconnecting:
+      // fetch the latest from the server, which also retries anything that failed to send.
       useEffect(() => {
-        const retry = () => { if (readyRef.current && userRef.current && hasUnsynced()) schedulePush(0); };
-        const onVis = () => { if (document.visibilityState === "visible") retry(); };
-        window.addEventListener("online", retry); document.addEventListener("visibilitychange", onVis);
-        return () => { window.removeEventListener("online", retry); document.removeEventListener("visibilitychange", onVis); };
+        const onVis = () => { if (document.visibilityState === "visible") pull(); else flushNow(); };
+        window.addEventListener("online", pull);
+        window.addEventListener("pagehide", flushNow);
+        document.addEventListener("visibilitychange", onVis);
+        window.__flushSync = flushNow;
+        window.__pullSync = pull;
+        return () => {
+          window.removeEventListener("online", pull); window.removeEventListener("pagehide", flushNow);
+          document.removeEventListener("visibilitychange", onVis);
+        };
       }, []);
 
       // Detect a genuine local edit (store diverges from the synced baseline), stamp the
-      // real edit time, and push up when signed in. Loads and applied remote updates match
-      // the baseline, so they never count as edits and never restamp the clock.
+      // real edit time, and push it up right away when signed in. Loads and applied remote
+      // updates match the baseline, so they never count as edits and never restamp the clock.
       useEffect(() => {
         const json = sig(store, travel);
         if (json === lastSyncedRef.current) return;   // load / remote echo — not a local edit
         lastSyncedRef.current = json;
         setLocalUpdated(Date.now());
-        if (!fbRef.current || !user || !readyRef.current) return; // stamped locally; pushed once the cloud is reachable
-        schedulePush(700);
+        if (!fbRef.current || !user || !readyRef.current) { notifyPending(); return; } // pushed once the cloud answers
+        schedulePush(250);
       }, [store, travel, user]);
 
       const signIn = () => {
